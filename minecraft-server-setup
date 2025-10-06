@@ -1,0 +1,266 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# -----------------------
+# CONFIG
+# -----------------------
+SERVER_NAME="chjksmp"
+SERVER_USER="${SUDO_USER:-$USER}"
+SERVER_HOME="/opt/${SERVER_NAME}"
+SERVICE_NAME="${SERVER_NAME}"
+MAX_PLAYERS=50
+USE_EXPERIMENTAL=true
+DISCORD_WEBHOOK="YOUR_WEBHOOK_URL_HERE"
+
+declare -A PLUGINS=(
+  ["LiteAntiCheat"]="https://github.com/kangarko/LiteAC/releases/latest/download/LiteAntiCheat.jar"
+  ["CoreProtect"]="https://github.com/TechFort/CoreProtect/releases/latest/download/CoreProtect.jar"
+  ["Orebfuscator"]="https://ci.oresoftware.org/job/Orebfuscator/lastSuccessfulBuild/artifact/target/Orebfuscator.jar"
+  ["Geyser-Spigot"]="https://ci.opencollab.dev/job/GeyserMC/job/Geyser/job/master/lastSuccessfulBuild/artifact/bootstrap/spigot/target/Geyser-Spigot.jar"
+  ["Floodgate"]="https://ci.opencollab.dev/job/GeyserMC/job/Floodgate/job/master/lastSuccessfulBuild/artifact/spigot/target/Floodgate.jar"
+  ["WorldBorder"]="https://github.com/EstiNet/WorldBorder/releases/latest/download/WorldBorder.jar"
+  ["ItemRestrict"]="https://www.spigotmc.org/resources/itemrestrict.73812/download?version=573844"
+)
+
+# -----------------------
+# FUNCTIONS
+# -----------------------
+notify_discord() {
+  local title="$1"
+  local description="$2"
+  if [[ -z "$DISCORD_WEBHOOK" || "$DISCORD_WEBHOOK" == "YOUR_WEBHOOK_URL_HERE" ]]; then return 0; fi
+  curl -s -H "Content-Type: application/json" -X POST \
+    -d "{\"username\":\"${SERVER_NAME}\",\"embeds\":[{\"title\":\"${title}\",\"description\":\"${description//\"/\\\"}\",\"color\":5763719,\"timestamp\":\"$(date -u +"%Y-%m-%dT%H:%M:%SZ")\"}]}" \
+    "$DISCORD_WEBHOOK" >/dev/null 2>&1 || true
+}
+
+# -----------------------
+# AUTO RAM DETECTION
+# -----------------------
+TOTAL_RAM_KB=$(awk '/MemTotal/ {print $2}' /proc/meminfo)
+TOTAL_RAM_MB=$(( TOTAL_RAM_KB / 1024 ))
+ALLOC_MB=$(( TOTAL_RAM_MB / 2 ))
+(( ALLOC_MB > 65536 )) && ALLOC_MB=65536
+(( ALLOC_MB < 1024 )) && ALLOC_MB=1024
+RAM="${ALLOC_MB}M"
+echo "Detected total RAM: ${TOTAL_RAM_MB}MB -> allocating ${RAM} to Minecraft"
+
+# -----------------------
+# DEPENDENCIES
+# -----------------------
+sudo apt update
+sudo apt install -y openjdk-17-jdk curl jq unzip wget git sqlite3 screen
+
+# -----------------------
+# SERVER DIRECTORY
+# -----------------------
+sudo mkdir -p "$SERVER_HOME"
+sudo chown -R "$SERVER_USER":"$SERVER_USER" "$SERVER_HOME"
+cd "$SERVER_HOME"
+
+# -----------------------
+# PAPERMC DOWNLOAD FUNCTION
+# -----------------------
+download_paper() {
+  local version builds_json build_num jarname url
+  PAPER_API="https://api.papermc.io/v2/projects/paper/versions"
+
+  # pick latest 1.21.x version
+  version=$(curl -s "$PAPER_API" | jq -r '.versions[]' | grep "^1\.21\." | tail -n1)
+  builds_json="https://api.papermc.io/v2/projects/paper/versions/${version}/builds"
+
+  if [[ "$USE_EXPERIMENTAL" == true ]]; then
+    build_num=$(curl -s "$builds_json" | jq -r '.builds[] | select(.experimental==true) | .build' | sort -nr | head -n1)
+    [[ -z "$build_num" ]] && build_num=$(curl -s "$builds_json" | jq -r '.builds | max')
+  else
+    build_num=$(curl -s "$builds_json" | jq -r '.builds | max')
+  fi
+
+  jarname="paper-${version}-${build_num}.jar"
+  url="https://api.papermc.io/v2/projects/paper/versions/${version}/builds/${build_num}/downloads/${jarname}"
+  wget -q --show-progress -O "${SERVER_HOME}/${jarname}" "$url"
+  ln -sf "${SERVER_HOME}/${jarname}" "${SERVER_HOME}/paper-latest.jar"
+  echo "${version}-${build_num}" > "${SERVER_HOME}/paper-version.txt"
+  notify_discord "PaperMC Installed" "Downloaded PaperMC ${version}-${build_num}"
+}
+download_paper
+
+# -----------------------
+# EULA
+# -----------------------
+echo "eula=true" > "${SERVER_HOME}/eula.txt"
+
+# -----------------------
+# INITIAL START (GENERATE CONFIGS)
+# -----------------------
+nohup java -Xmx512M -Xms512M -jar "${SERVER_HOME}/paper-latest.jar" nogui >/dev/null 2>&1 &
+sleep 60
+pkill -f "paper-latest.jar" -u "$SERVER_USER" || true
+sleep 5
+
+# -----------------------
+# SERVER.PROPERTIES
+# -----------------------
+cat > "${SERVER_HOME}/server.properties" <<EOF
+max-players=${MAX_PLAYERS}
+view-distance=10
+white-list=true
+allow-nether=false
+allow-end=false
+enable-command-block=true
+level-type=default
+EOF
+
+# -----------------------
+# PLUGIN DOWNLOAD
+# -----------------------
+PLUGIN_DIR="${SERVER_HOME}/plugins"
+mkdir -p "$PLUGIN_DIR"
+for plugin in "${!PLUGINS[@]}"; do
+  wget -q --show-progress -O "$PLUGIN_DIR/$plugin.jar" "${PLUGINS[$plugin]}" || echo "Warning: failed to download $plugin"
+done
+
+# -----------------------
+# ITEMRESTRICT CONFIG
+# -----------------------
+mkdir -p "${PLUGIN_DIR}/ItemRestrict"
+cat > "${PLUGIN_DIR}/ItemRestrict/config.yml" <<'EOF'
+disable:
+  items:
+    - copper_sword
+    - copper_pickaxe
+    - copper_axe
+    - copper_shovel
+    - copper_hoe
+    - copper_helmet
+    - copper_chestplate
+    - copper_leggings
+    - copper_boots
+  mobs: []
+EOF
+
+# -----------------------
+# WORLDBORDER CONFIG
+# -----------------------
+mkdir -p "${PLUGIN_DIR}/WorldBorder"
+cat > "${PLUGIN_DIR}/WorldBorder/config.yml" <<EOF
+worlds:
+  world:
+    radius: 30000000
+    shape: square
+    center: [0,0]
+EOF
+
+# -----------------------
+# AFK SETTINGS
+# -----------------------
+cat > "${SERVER_HOME}/spigot.yml" <<EOF
+settings:
+  timeout-time: 0
+EOF
+
+mkdir -p "${SERVER_HOME}/config/paper"
+cat > "${SERVER_HOME}/config/paper/paper-global.yml" <<EOF
+settings:
+  afk:
+    kick-players: false
+  player-auto-save-rate: -1
+EOF
+
+# -----------------------
+# BACKUP SCRIPT
+# -----------------------
+cat > "${SERVER_HOME}/backup.sh" <<'EOF'
+#!/usr/bin/env bash
+SERVER_HOME="/opt/chjksmp"
+BACKUP_DIR="$SERVER_HOME/backups"
+mkdir -p "$BACKUP_DIR"
+TIMESTAMP=$(date +%F_%H-%M)
+tar --exclude='backups' --exclude='logs' -czf "$BACKUP_DIR/world_backup_$TIMESTAMP.tar.gz" -C "$SERVER_HOME" .
+ls -1tr "$BACKUP_DIR"/*.tar.gz 2>/dev/null | head -n -14 | xargs -r rm -f
+EOF
+chmod +x "${SERVER_HOME}/backup.sh"
+
+# -----------------------
+# AUTO-UPDATE PAPER SCRIPT (EXPERIMENTAL)
+# -----------------------
+cat > "${SERVER_HOME}/update_paper.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+SERVER_HOME="/opt/chjksmp"
+SERVICE_NAME="chjksmp"
+DISCORD_WEBHOOK="${DISCORD_WEBHOOK:-}"
+USE_EXPERIMENTAL=true
+
+PAPER_API="https://api.papermc.io/v2/projects/paper/versions"
+LATEST_VERSION=$(curl -s "$PAPER_API" | jq -r '.versions[]' | grep "^1\.21\." | tail -n1)
+BUILD_API="https://api.papermc.io/v2/projects/paper/versions/${LATEST_VERSION}/builds"
+
+if [[ "$USE_EXPERIMENTAL" == true ]]; then
+  LATEST_BUILD=$(curl -s "$BUILD_API" | jq -r '.builds[] | select(.experimental==true) | .build' | sort -nr | head -n1)
+  [[ -z "$LATEST_BUILD" ]] && LATEST_BUILD=$(curl -s "$BUILD_API" | jq -r '.builds | max')
+else
+  LATEST_BUILD=$(curl -s "$BUILD_API" | jq -r '.builds | max')
+fi
+
+PAPER_JAR="$SERVER_HOME/paper-${LATEST_VERSION}-${LATEST_BUILD}.jar"
+
+if [[ ! -f "$PAPER_JAR" ]]; then
+  echo "Downloading new PaperMC build ${LATEST_VERSION}-${LATEST_BUILD}..."
+  wget -q --show-progress -O "$PAPER_JAR" "https://api.papermc.io/v2/projects/paper/versions/${LATEST_VERSION}/builds/${LATEST_BUILD}/downloads/$(basename "$PAPER_JAR")"
+  ln -sf "$PAPER_JAR" "$SERVER_HOME/paper-latest.jar"
+  systemctl restart "$SERVICE_NAME"
+
+  # Discord notification
+  PREV_VERSION=$(cat "$SERVER_HOME/paper-version.txt" 2>/dev/null || echo "none")
+  echo "${LATEST_VERSION}-${LATEST_BUILD}" > "$SERVER_HOME/paper-version.txt"
+  if [[ -n "$DISCORD_WEBHOOK" && "$DISCORD_WEBHOOK" != "YOUR_WEBHOOK_URL_HERE" ]]; then
+    curl -s -H "Content-Type: application/json" -X POST \
+      -d "{\"username\":\"${SERVICE_NAME}\",\"embeds\":[{\"title\":\"PaperMC Updated\",\"description\":\"Updated from ${PREV_VERSION} to ${LATEST_VERSION}-${LATEST_BUILD}\",\"color\":5763719,\"timestamp\":\"$(date -u +"%Y-%m-%dT%H:%M:%SZ")\"}]}" \
+      "$DISCORD_WEBHOOK" >/dev/null 2>&1 || true
+  fi
+else
+  echo "Server is already running latest build: ${LATEST_VERSION}-${LATEST_BUILD}"
+fi
+EOF
+chmod +x "${SERVER_HOME}/update_paper.sh"
+
+# -----------------------
+# SYSTEMD SERVICE
+# -----------------------
+sudo bash -c "cat > /etc/systemd/system/${SERVICE_NAME}.service" <<EOF
+[Unit]
+Description=Minecraft Server ${SERVER_NAME}
+After=network.target
+
+[Service]
+User=${SERVER_USER}
+WorkingDirectory=${SERVER_HOME}
+ExecStart=/usr/bin/java -Xmx${RAM} -Xms${RAM} -jar ${SERVER_HOME}/paper-latest.jar nogui
+Restart=on-failure
+StandardOutput=append:${SERVER_HOME}/server.log
+StandardError=append:${SERVER_HOME}/server.log
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable "${SERVICE_NAME}.service"
+sudo systemctl start "${SERVICE_NAME}.service"
+
+# -----------------------
+# CRON JOBS (no duplicates)
+# -----------------------
+(crontab -l 2>/dev/null | grep -q -F "${SERVER_HOME}/backup.sh") || (crontab -l 2>/dev/null; echo "0 */6 * * * ${SERVER_HOME}/backup.sh >> ${SERVER_HOME}/backup.log 2>&1") | crontab -
+(crontab -l 2>/dev/null | grep -q -F "${SERVER_HOME}/update_paper.sh") || (crontab -l 2>/dev/null; echo "0 3 * * * ${SERVER_HOME}/update_paper.sh >> ${SERVER_HOME}/update.log 2>&1") | crontab -
+
+echo "--------------------------------------------------"
+echo "✅ Server setup complete!"
+echo "Server: ${SERVER_NAME} running latest PaperMC 1.21.x"
+echo "Systemd service: sudo systemctl status ${SERVICE_NAME}"
+echo "Paper jar symlink: ${SERVER_HOME}/paper-latest.jar"
+echo "Backups every 6 hours: ${SERVER_HOME}/backup.sh"
+echo "Auto-update Paper nightly (3 AM): ${SERVER_HOME}/update_paper.sh"
+echo "AFK allowed 24/7, ItemRestrict copper tools/armor disabled, future items commented"
